@@ -904,9 +904,9 @@ impl PassthroughFs {
             .map(|result| result.0)
     }
 
-    fn do_lookup(&self, parent: Inode, name: &CStr) -> io::Result<Entry> {
+    fn do_lookup(&self, parent: Inode, name: LookupName<'_>) -> io::Result<Entry> {
         let p = self.inodes.get(parent).ok_or_else(ebadf)?;
-        let (existing_inode, path_fd, st, handle) = self.try_lookup_implementation(&p, name)?;
+        let (existing_inode, path_fd, st, handle) = self.try_lookup_implementation(&p, &name)?;
 
         let mut attr_flags: u32 = 0;
 
@@ -929,14 +929,14 @@ impl PassthroughFs {
             let mig_info = if self.track_migration_info.load(Ordering::Relaxed)
                 // "." and ".." are not valid names for migration info (required for NFS support).
                 // Unlikely, they probably resolve to inodes already in the store.
-                && name.to_bytes() != b"."
-                && name.to_bytes() != b".."
+                && !name.is_dot()
+                && !name.is_dotdot()
             {
                 let parent_strong_ref = StrongInodeReference::new_with_data(p, &self.inodes)?;
                 Some(InodeMigrationInfo::new(
                     &self.cfg,
                     parent_strong_ref,
-                    name,
+                    &name,
                     &file_or_handle,
                 )?)
             } else {
@@ -1677,7 +1677,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn lookup(&self, _ctx: Context, parent: Inode, name: LookupName<'_>) -> io::Result<Entry> {
-        self.do_lookup(parent, &name)
+        self.do_lookup(parent, name)
     }
 
     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
@@ -1751,7 +1751,7 @@ impl FileSystem for PassthroughFs {
             }
         }
 
-        self.do_lookup(parent, &name)
+        self.do_lookup(parent, name.into())
     }
 
     fn rmdir(&self, _ctx: Context, parent: Inode, name: FileName<'_>) -> io::Result<()> {
@@ -1845,14 +1845,14 @@ impl FileSystem for PassthroughFs {
                     _ => return Err(last_error),
                 }
 
-                let entry = self.do_lookup(parent, &name)?;
+                let entry = self.do_lookup(parent, name.into())?;
                 let (handle, _) = self.do_open(entry.inode, kill_priv, flags)?;
                 let handle = handle.ok_or_else(ebadf)?;
 
                 (entry, handle)
             }
             Ok(fd) => {
-                let entry = self.do_lookup(parent, &name)?;
+                let entry = self.do_lookup(parent, name.into())?;
 
                 let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
                 let data = HandleData {
@@ -2202,7 +2202,7 @@ impl FileSystem for PassthroughFs {
                 return Err(e);
             }
         }
-        self.do_lookup(parent, &name)
+        self.do_lookup(parent, name.into())
     }
 
     fn link(
@@ -2236,7 +2236,7 @@ impl FileSystem for PassthroughFs {
             self.after_invalidating_path(invalidated_inode, "Overwrote (via link)");
         }
         if res == 0 {
-            self.do_lookup(newparent, &newname)
+            self.do_lookup(newparent, newname.into())
         } else {
             Err(io::Error::last_os_error())
         }
@@ -2284,7 +2284,7 @@ impl FileSystem for PassthroughFs {
             }
         }
 
-        self.do_lookup(parent, &name)
+        self.do_lookup(parent, name.into())
     }
 
     fn readlink(&self, _ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
