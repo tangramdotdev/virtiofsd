@@ -1,5 +1,5 @@
+use crate::fuse;
 use crate::Error;
-use crate::{fuse, util};
 
 use std::convert::TryFrom;
 use std::ffi::CStr;
@@ -21,18 +21,21 @@ impl Deref for FileName<'_> {
     }
 }
 
-impl<'a> TryFrom<&'a [u8]> for FileName<'a> {
-    type Error = crate::Error;
-
-    fn try_from(buf: &'a [u8]) -> crate::Result<Self> {
-        let name = util::bytes_to_cstr(buf)?;
+impl<'a> FileName<'a> {
+    fn try_new(name: &'a CStr) -> crate::Result<Self> {
         let bytes = name.to_bytes();
-
         if bytes.is_empty() || bytes.contains(&b'/') || bytes == b"." || bytes == b".." {
             return Err(Error::InvalidFileName);
         }
-
         Ok(Self(name))
+    }
+}
+
+impl<'a> TryFrom<&'a CStr> for FileName<'a> {
+    type Error = Error;
+
+    fn try_from(name: &'a CStr) -> crate::Result<Self> {
+        Self::try_new(name)
     }
 }
 
@@ -103,18 +106,13 @@ mod tests {
         CString::new(s).unwrap()
     }
 
-    fn cstr_bytes(s: &str) -> Vec<u8> {
-        // We cannot use c"" literals with edition 2018
-        CString::new(s).unwrap().into_bytes_with_nul()
-    }
-
     #[test]
     fn filename_accepts_valid() {
         let cases = &["file", ".hidden", "..foo"];
         for name in cases {
-            let buf = cstr_bytes(name);
+            let name = cstring(name);
             assert!(
-                FileName::try_from(buf.as_slice()).is_ok(),
+                FileName::try_from(name.as_c_str()).is_ok(),
                 "should accept {:?}",
                 name
             );
@@ -133,23 +131,13 @@ mod tests {
             "../../../tmp/secret",
         ];
         for name in cases {
-            let buf = cstr_bytes(name);
+            let name = cstring(name);
             assert!(
-                FileName::try_from(buf.as_slice()).is_err(),
+                FileName::try_from(name.as_c_str()).is_err(),
                 "should reject {:?}",
                 name
             );
         }
-    }
-
-    #[test]
-    fn filename_rejects_missing_nul_terminator() {
-        assert!(FileName::try_from(b"hello" as &[u8]).is_err());
-    }
-
-    #[test]
-    fn filename_rejects_interior_nul() {
-        assert!(FileName::try_from(b"hel\0lo\0" as &[u8]).is_err());
     }
 
     #[test]
@@ -208,8 +196,8 @@ mod tests {
 
     #[test]
     fn filename_converts_to_lookup_name() {
-        let buf = cstr_bytes("file");
-        let fname = FileName::try_from(buf.as_slice()).unwrap();
+        let name = cstring("file");
+        let fname = FileName::try_from(name.as_c_str()).unwrap();
         let lname: LookupName = fname.into();
         assert_eq!(lname.to_bytes(), b"file");
     }
