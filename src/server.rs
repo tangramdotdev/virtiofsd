@@ -220,8 +220,9 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut buf = vec![0u8; namelen];
 
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let name = bytes_to_cstr(buf.as_ref())?;
 
-        let name = LookupName::try_new(in_header.nodeid, buf.as_ref())?;
+        let name = LookupName::from_cstr_at(in_header.nodeid, name)?;
 
         match self
             .fs
@@ -1055,10 +1056,10 @@ impl<F: FileSystem + Sync> Server<F> {
         dir_entry: DirEntry<'d>,
     ) -> io::Result<(DirEntry<'d>, Entry)> {
         let parent = in_header.nodeid.into();
-        // The root resolution in try_new has no effect here because "." and ".."
+        // The root resolution in from_cstr_at() has no effect here because "." and ".."
         // entries are skipped below and never reach self.fs.lookup().
-        let name = LookupName::try_new(in_header.nodeid, dir_entry.name.to_bytes_with_nul())
-            .map_err(|_| einval())?;
+        let name =
+            LookupName::from_cstr_at(in_header.nodeid, dir_entry.name).map_err(|_| einval())?;
         let entry = if name.is_dot() || name.is_dotdot() {
             // We use 0 for the inode value to indicate a negative entry.
             Entry {

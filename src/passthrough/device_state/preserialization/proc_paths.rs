@@ -427,9 +427,8 @@ pub(in crate::passthrough) fn set_path_migration_info_from_proc_self_fd(
         // Both `unwrap()`s must succeed: We know the path is UTF-8, and we know it does not
         // contain internal NULs (because it used to be a CString before)
         let element_cstr = CString::new(element.to_str().unwrap()).unwrap();
-        let element_name =
-            LookupName::try_new(parent.get().inode, element_cstr.as_bytes_with_nul())
-                .expect("a path component cannot contain '/' or be empty");
+        let element_name = LookupName::from_cstr_at(parent.get().inode, &element_cstr)
+            .expect("a path component cannot contain '/' or be empty");
         // This look-up automatically sets the inode migration data on this inode.
         // If we fail the look-up (i.e. fail to traverse the path), other migration methods are
         // unlikely to succeed either, so consider errors here unrecoverable.
