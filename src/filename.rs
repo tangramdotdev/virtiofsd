@@ -1,5 +1,4 @@
-use crate::fuse;
-use crate::Error;
+use crate::{fuse, Error};
 
 use std::convert::TryFrom;
 use std::ffi::CStr;
