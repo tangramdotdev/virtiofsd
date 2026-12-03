@@ -1,5 +1,5 @@
+use crate::fuse;
 use crate::Error;
-use crate::{fuse, util};
 
 use std::convert::TryFrom;
 use std::ffi::CStr;
@@ -21,18 +21,21 @@ impl Deref for FileName<'_> {
     }
 }
 
-impl<'a> TryFrom<&'a [u8]> for FileName<'a> {
-    type Error = crate::Error;
-
-    fn try_from(buf: &'a [u8]) -> crate::Result<Self> {
-        let name = util::bytes_to_cstr(buf)?;
+impl<'a> FileName<'a> {
+    fn try_new(name: &'a CStr) -> crate::Result<Self> {
         let bytes = name.to_bytes();
-
         if bytes.is_empty() || bytes.contains(&b'/') || bytes == b"." || bytes == b".." {
             return Err(Error::InvalidFileName);
         }
-
         Ok(Self(name))
+    }
+}
+
+impl<'a> TryFrom<&'a CStr> for FileName<'a> {
+    type Error = Error;
+
+    fn try_from(name: &'a CStr) -> crate::Result<Self> {
+        Self::try_new(name)
     }
 }
 
@@ -47,8 +50,7 @@ pub struct LookupName<'a>(&'a CStr);
 const DOT: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b".\0") };
 
 impl<'a> LookupName<'a> {
-    pub fn try_new(parent: u64, buf: &'a [u8]) -> crate::Result<Self> {
-        let name = util::bytes_to_cstr(buf)?;
+    pub fn from_cstr_at(parent: u64, name: &'a CStr) -> crate::Result<Self> {
         let bytes = name.to_bytes();
 
         if bytes.is_empty() || bytes.contains(&b'/') {
@@ -100,18 +102,17 @@ mod tests {
     use super::*;
     use std::ffi::CString;
 
-    fn cstr_bytes(s: &str) -> Vec<u8> {
-        // We cannot use c"" literals with edition 2018
-        CString::new(s).unwrap().into_bytes_with_nul()
+    fn cstring(s: &str) -> CString {
+        CString::new(s).unwrap()
     }
 
     #[test]
     fn filename_accepts_valid() {
         let cases = &["file", ".hidden", "..foo"];
         for name in cases {
-            let buf = cstr_bytes(name);
+            let name = cstring(name);
             assert!(
-                FileName::try_from(buf.as_slice()).is_ok(),
+                FileName::try_from(name.as_c_str()).is_ok(),
                 "should accept {:?}",
                 name
             );
@@ -130,9 +131,9 @@ mod tests {
             "../../../tmp/secret",
         ];
         for name in cases {
-            let buf = cstr_bytes(name);
+            let name = cstring(name);
             assert!(
-                FileName::try_from(buf.as_slice()).is_err(),
+                FileName::try_from(name.as_c_str()).is_err(),
                 "should reject {:?}",
                 name
             );
@@ -140,22 +141,12 @@ mod tests {
     }
 
     #[test]
-    fn filename_rejects_missing_nul_terminator() {
-        assert!(FileName::try_from(b"hello" as &[u8]).is_err());
-    }
-
-    #[test]
-    fn filename_rejects_interior_nul() {
-        assert!(FileName::try_from(b"hel\0lo\0" as &[u8]).is_err());
-    }
-
-    #[test]
     fn lookup_name_accepts_valid() {
         let cases = &["file", ".", "..", ".hidden", "..foo"];
         for name in cases {
-            let buf = cstr_bytes(name);
+            let name = cstring(name);
             assert!(
-                LookupName::try_new(2, &buf).is_ok(),
+                LookupName::from_cstr_at(2, &name).is_ok(),
                 "should accept {:?}",
                 name
             );
@@ -164,29 +155,29 @@ mod tests {
 
     #[test]
     fn lookup_name_resolves_dotdot_at_root() {
-        let buf = cstr_bytes("..");
-        let name = LookupName::try_new(fuse::ROOT_ID, &buf).unwrap();
+        let name = cstring("..");
+        let name = LookupName::from_cstr_at(fuse::ROOT_ID, &name).unwrap();
         assert_eq!(name.to_bytes(), b".");
     }
 
     #[test]
     fn lookup_name_preserves_dotdot_for_non_root() {
-        let buf = cstr_bytes("..");
-        let name = LookupName::try_new(2, &buf).unwrap();
+        let name = cstring("..");
+        let name = LookupName::from_cstr_at(2, &name).unwrap();
         assert_eq!(name.to_bytes(), b"..");
     }
 
     #[test]
     fn lookup_name_preserves_dot_at_root() {
-        let buf = cstr_bytes(".");
-        let name = LookupName::try_new(fuse::ROOT_ID, &buf).unwrap();
+        let name = cstring(".");
+        let name = LookupName::from_cstr_at(fuse::ROOT_ID, &name).unwrap();
         assert_eq!(name.to_bytes(), b".");
     }
 
     #[test]
     fn lookup_name_preserves_regular_name_at_root() {
-        let buf = cstr_bytes("file");
-        let name = LookupName::try_new(fuse::ROOT_ID, &buf).unwrap();
+        let name = cstring("file");
+        let name = LookupName::from_cstr_at(fuse::ROOT_ID, &name).unwrap();
         assert_eq!(name.to_bytes(), b"file");
     }
 
@@ -194,9 +185,9 @@ mod tests {
     fn lookup_name_rejects_invalid() {
         let cases = &["", "/", "a/b", "/etc/passwd", "../../../tmp/secret"];
         for name in cases {
-            let buf = cstr_bytes(name);
+            let name = cstring(name);
             assert!(
-                LookupName::try_new(2, &buf).is_err(),
+                LookupName::from_cstr_at(2, &name).is_err(),
                 "should reject {:?}",
                 name
             );
@@ -204,19 +195,9 @@ mod tests {
     }
 
     #[test]
-    fn lookup_name_rejects_missing_nul_terminator() {
-        assert!(LookupName::try_new(2, b"hello").is_err());
-    }
-
-    #[test]
-    fn lookup_name_rejects_interior_nul() {
-        assert!(LookupName::try_new(2, b"hel\0lo\0").is_err());
-    }
-
-    #[test]
     fn filename_converts_to_lookup_name() {
-        let buf = cstr_bytes("file");
-        let fname = FileName::try_from(buf.as_slice()).unwrap();
+        let name = cstring("file");
+        let fname = FileName::try_from(name.as_c_str()).unwrap();
         let lname: LookupName = fname.into();
         assert_eq!(lname.to_bytes(), b"file");
     }

@@ -220,8 +220,9 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut buf = vec![0u8; namelen];
 
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let name = bytes_to_cstr(buf.as_ref())?;
 
-        let name = LookupName::try_new(in_header.nodeid, buf.as_ref())?;
+        let name = LookupName::from_cstr_at(in_header.nodeid, name)?;
 
         match self
             .fs
@@ -335,6 +336,8 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
+        let name = bytes_to_cstr(name)?;
+
         match self.fs.symlink(
             Context::from(in_header),
             bytes_to_cstr(linkname)?,
@@ -369,6 +372,8 @@ impl<F: FileSystem + Sync> Server<F> {
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+
+        let name = bytes_to_cstr(name)?;
 
         match self.fs.mknod(
             Context::from(in_header),
@@ -405,6 +410,8 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
+        let name = bytes_to_cstr(name)?;
+
         match self.fs.mkdir(
             Context::from(in_header),
             in_header.nodeid.into(),
@@ -429,11 +436,12 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut name = vec![0; namelen];
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = bytes_to_cstr(name.as_slice())?;
 
         match self.fs.unlink(
             Context::from(in_header),
             in_header.nodeid.into(),
-            FileName::try_from(name.as_slice())?,
+            FileName::try_from(name)?,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
@@ -447,11 +455,12 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut name = vec![0; namelen];
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = bytes_to_cstr(name.as_slice())?;
 
         match self.fs.rmdir(
             Context::from(in_header),
             in_header.nodeid.into(),
-            FileName::try_from(name.as_slice())?,
+            FileName::try_from(name)?,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
@@ -483,6 +492,8 @@ impl<F: FileSystem + Sync> Server<F> {
             .ok_or(Error::MissingParameter)?;
 
         let (oldname, newname) = buf.split_at(split_pos);
+        let oldname = bytes_to_cstr(oldname)?;
+        let newname = bytes_to_cstr(newname)?;
 
         match self.fs.rename(
             Context::from(in_header),
@@ -522,12 +533,13 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut name = vec![0; namelen];
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = bytes_to_cstr(name.as_slice())?;
 
         match self.fs.link(
             Context::from(in_header),
             oldnodeid.into(),
             in_header.nodeid.into(),
-            FileName::try_from(name.as_slice())?,
+            FileName::try_from(name)?,
         ) {
             Ok(entry) => {
                 let out = EntryOut::from(entry);
@@ -1055,10 +1067,10 @@ impl<F: FileSystem + Sync> Server<F> {
         dir_entry: DirEntry<'d>,
     ) -> io::Result<(DirEntry<'d>, Entry)> {
         let parent = in_header.nodeid.into();
-        // The root resolution in try_new has no effect here because "." and ".."
+        // The root resolution in from_cstr_at() has no effect here because "." and ".."
         // entries are skipped below and never reach self.fs.lookup().
-        let name = LookupName::try_new(in_header.nodeid, dir_entry.name.to_bytes_with_nul())
-            .map_err(|_| einval())?;
+        let name =
+            LookupName::from_cstr_at(in_header.nodeid, dir_entry.name).map_err(|_| einval())?;
         let entry = if name.is_dot() || name.is_dotdot() {
             // We use 0 for the inode value to indicate a negative entry.
             Entry {
@@ -1259,6 +1271,8 @@ impl<F: FileSystem + Sync> Server<F> {
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
+
+        let name = bytes_to_cstr(name)?;
 
         match self.fs.create(
             Context::from(in_header),

@@ -357,7 +357,7 @@ impl serialized::Inode {
     ) -> io::Result<InodeData> {
         let parent_fd = parent.get().get_file()?;
         let filename_c = CString::new(filename).map_err(other_io_error)?;
-        FileName::try_from(filename_c.to_bytes_with_nul()).map_err(|_| {
+        FileName::try_from(filename_c.as_c_str()).map_err(|_| {
             other_io_error(format!(
                 "Invalid filename in migration stream: {filename:?}"
             ))
