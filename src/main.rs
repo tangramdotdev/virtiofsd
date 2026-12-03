@@ -167,7 +167,7 @@ struct Opt {
 
     /// Add custom rules for translating extended attributes between host and guest
     /// (e.g. :map::user.virtiofs.:)
-    #[arg(long, value_parser = |s: &_| XattrMap::try_from(s))]
+    #[arg(long)]
     xattrmap: Option<XattrMap>,
 
     /// Sandbox mechanism to isolate the daemon process (namespace, chroot, none)
