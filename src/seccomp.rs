@@ -88,6 +88,13 @@ pub fn enable_seccomp(action: SeccompAction, allow_remote_logging: bool) -> Resu
     allow_syscall!(ctx, libc::SYS_brk);
     allow_syscall!(ctx, libc::SYS_capget); // For CAP_FSETID
     allow_syscall!(ctx, libc::SYS_capset);
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "s390x",
+        target_arch = "powerpc64",
+        target_arch = "sparc64"
+    ))]
+    allow_syscall!(ctx, libc::SYS_chmod); // Used by musl's fchmod() for O_PATH descriptors
     allow_syscall!(ctx, libc::SYS_clock_gettime);
     allow_syscall!(ctx, libc::SYS_clone);
     allow_syscall!(ctx, libc::SYS_clone3);
