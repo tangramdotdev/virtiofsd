@@ -669,7 +669,7 @@ impl PassthroughFs {
             .ok_or_else(ebadf)
     }
 
-    fn open_inode(&self, data: &InodeData, mut flags: i32) -> io::Result<File> {
+    fn prepare_open_flags(&self, mut flags: i32) -> i32 {
         // When writeback caching is enabled, the kernel may send read requests even if the
         // userspace program opened the file write-only. So we need to ensure that we have opened
         // the file for reading as well as writing.
@@ -679,20 +679,26 @@ impl PassthroughFs {
             flags |= libc::O_RDWR;
         }
 
-        // When writeback caching is enabled the kernel is responsible for handling `O_APPEND`.
-        // However, this breaks atomicity as the file may have changed on disk, invalidating the
-        // cached copy of the data in the kernel and the offset that the kernel thinks is the end of
-        // the file. Just allow this for now as it is the user's responsibility to enable writeback
-        // caching only for directories that are not shared. It also means that we need to clear the
-        // `O_APPEND` flag.
-        if writeback && flags & libc::O_APPEND != 0 {
-            flags &= !libc::O_APPEND;
+        // We need to clean the `O_APPEND` flag in case the file is mem mapped or if the flag
+        // is later modified in the guest using `fcntl(F_SETFL)`. We do a per-write `O_APPEND`
+        // check setting `RWF_APPEND` for non-mmapped writes, if necessary.
+        flags &= !libc::O_APPEND;
+
+        // Clean O_NOATIME (unless specified otherwise with --preserve-noatime) to prevent
+        // potential permission errors when running in unprivileged mode.
+        if self.cfg.clean_noatime {
+            flags &= !libc::O_NOATIME;
         }
 
         if !self.cfg.allow_direct_io && flags & libc::O_DIRECT != 0 {
             flags &= !libc::O_DIRECT;
         }
 
+        flags
+    }
+
+    fn open_inode(&self, data: &InodeData, flags: i32) -> io::Result<File> {
+        let flags = self.prepare_open_flags(flags);
         data.open_file(flags | libc::O_CLOEXEC, &self.proc_self_fd)?
             .into_file()
     }
@@ -982,16 +988,7 @@ impl PassthroughFs {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        // We need to clean the `O_APPEND` flag in case the file is mem mapped or if the flag
-        // is later modified in the guest using `fcntl(F_SETFL)`. We do a per-write `O_APPEND`
-        // check setting `RWF_APPEND` for non-mmapped writes, if necessary.
-        let mut flags = flags & !(libc::O_APPEND as u32);
-
-        // Clean O_NOATIME (unless specified otherwise with --preserve-noatime) to prevent
-        // potential permission errors when running in unprivileged mode.
-        if self.cfg.clean_noatime {
-            flags &= !(libc::O_NOATIME as u32)
-        }
+        let flags = self.prepare_open_flags(flags as i32) as u32;
 
         let inode_data = self.inodes.get(inode).ok_or_else(ebadf)?;
         let file_type = FileType::from_mode(inode_data.mode);
