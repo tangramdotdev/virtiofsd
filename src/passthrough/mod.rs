@@ -988,8 +988,6 @@ impl PassthroughFs {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        let flags = self.prepare_open_flags(flags as i32) as u32;
-
         let inode_data = self.inodes.get(inode).ok_or_else(ebadf)?;
         let file_type = FileType::from_mode(inode_data.mode);
         let file = {
@@ -2808,6 +2806,7 @@ impl From<GuestFile> for HandleDataFile {
 mod tests {
     use super::*;
 
+    use crate::filesystem::SerializableFileSystem;
     use vmm_sys_util::tempdir::TempDir;
 
     fn handle_flags(fs: &PassthroughFs, inode: Inode, handle: Handle) -> i32 {
@@ -2818,7 +2817,10 @@ mod tests {
         flags
     }
 
-    fn open_flags_apply_to_create_and_open(allow_direct_io: bool) {
+    fn open_flags_apply_to_create_open_and_restore(
+        allow_direct_io: bool,
+        restore_allow_direct_io: bool,
+    ) {
         let ctx = Context {
             uid: unsafe { libc::geteuid() }.into(),
             gid: unsafe { libc::getegid() }.into(),
@@ -2831,11 +2833,23 @@ mod tests {
             .try_into()
             .unwrap();
 
-        for (writeback, clean_noatime, expected_flags) in [
-            (false, true, libc::O_WRONLY),
-            (true, true, libc::O_RDWR),
-            (false, false, libc::O_WRONLY | libc::O_NOATIME),
+        for (writeback, clean_noatime, restore_clean_noatime, expected_flags) in [
+            (false, true, true, libc::O_WRONLY),
+            (true, true, true, libc::O_RDWR),
+            (false, false, false, libc::O_WRONLY | libc::O_NOATIME),
+            (false, true, false, libc::O_WRONLY),
         ] {
+            let restored_flags = expected_flags
+                | if restore_allow_direct_io {
+                    libc::O_DIRECT
+                } else {
+                    0
+                }
+                | if restore_clean_noatime {
+                    0
+                } else {
+                    libc::O_NOATIME
+                };
             let expected_flags = expected_flags | if allow_direct_io { libc::O_DIRECT } else { 0 };
             for use_openat2 in [false, true] {
                 let dir = TempDir::new().unwrap();
@@ -2878,6 +2892,23 @@ mod tests {
 
                 let (opened, _) = fs.open(ctx, entry.inode, false, flags).unwrap();
 
+                fs.prepare_serialization(Arc::new(AtomicBool::new(false)));
+                let state_path = dir.as_path().join("migration-state");
+                fs.serialize(File::create(&state_path).unwrap(), None)
+                    .unwrap();
+                let restored = PassthroughFs::new(Config {
+                    root_dir: dir.as_path().to_str().unwrap().to_owned(),
+                    inode_file_handles: InodeFileHandlesMode::Never,
+                    allow_direct_io: restore_allow_direct_io,
+                    writeback,
+                    clean_noatime: restore_clean_noatime,
+                    ..Default::default()
+                })
+                .unwrap();
+                restored
+                    .deserialize_and_apply(File::open(&state_path).unwrap())
+                    .unwrap();
+
                 for (operation, handle) in [
                     ("new-file CREATE", created),
                     ("existing-file CREATE", reopened),
@@ -2888,6 +2919,11 @@ mod tests {
                         expected_flags,
                         "allow_direct_io={allow_direct_io} writeback={writeback} clean_noatime={clean_noatime} openat2={use_openat2} {operation}",
                     );
+                    assert_eq!(
+                        handle_flags(&restored, entry.inode, handle.unwrap()) & mask,
+                        restored_flags,
+                        "restored allow_direct_io={restore_allow_direct_io} writeback={writeback} clean_noatime={restore_clean_noatime} openat2={use_openat2} {operation}",
+                    );
                 }
             }
         }
@@ -2895,13 +2931,14 @@ mod tests {
 
     #[test]
     fn open_flags_with_direct_io_disabled() {
-        open_flags_apply_to_create_and_open(false);
+        open_flags_apply_to_create_open_and_restore(false, false);
     }
 
     #[test]
     #[ignore = "requires a backing filesystem that accepts O_DIRECT"]
     fn open_flags_with_direct_io_enabled() {
-        open_flags_apply_to_create_and_open(true);
+        open_flags_apply_to_create_open_and_restore(false, true);
+        open_flags_apply_to_create_open_and_restore(true, true);
     }
 
     #[test]
