@@ -19,6 +19,11 @@ distribution, if available:
 dnf install libcap-ng-devel libseccomp-devel
 ```
 
+- SLES/openSUSE
+```shell
+zypper install libcap-ng-devel libseccomp-devel
+```
+
 - Debian/Ubuntu
 ```shell
 apt install libcap-ng-dev libseccomp-dev
