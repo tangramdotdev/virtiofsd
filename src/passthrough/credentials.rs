@@ -142,6 +142,14 @@ impl ScopedCaps {
             err
         })?;
 
+        // Raw effective-UID changes can restore kernel capabilities without
+        // updating libcap-ng's per-thread cache. Refresh before deciding
+        // whether the capability needs to be dropped.
+        capng::get_caps_process().map_err(|e| {
+            error!("couldn't refresh capabilities before dropping {cap}: {e:?}");
+            einval()
+        })?;
+
         if capng::have_capability(Type::EFFECTIVE, cap) {
             let req = vec![CUpdate {
                 action: Action::DROP,
