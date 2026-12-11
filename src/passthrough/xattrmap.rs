@@ -103,6 +103,7 @@ use std::convert::TryFrom;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::iter::Peekable;
+use std::str::FromStr;
 
 /// Expected error conditions with respect to parsing an XattrMap or
 /// attempting to match on a rule.
@@ -483,10 +484,10 @@ impl XattrMap {
     }
 }
 
-impl TryFrom<&str> for XattrMap {
-    type Error = Error;
+impl FromStr for XattrMap {
+    type Err = Error;
 
-    fn try_from(input: &str) -> Result<Self, Error> {
+    fn from_str(input: &str) -> Result<Self, Error> {
         let trimmed = input.trim();
         let mut unparsed = trimmed.chars().peekable();
         let mut rules: Vec<Rule> = vec![];
@@ -552,6 +553,14 @@ impl TryFrom<&str> for XattrMap {
         }
 
         Ok(Self { rules })
+    }
+}
+
+impl TryFrom<&str> for XattrMap {
+    type Error = <XattrMap as FromStr>::Err;
+
+    fn try_from(input: &str) -> Result<Self, Self::Error> {
+        Self::from_str(input)
     }
 }
 
