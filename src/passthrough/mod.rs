@@ -669,7 +669,7 @@ impl PassthroughFs {
             .ok_or_else(ebadf)
     }
 
-    fn open_inode(&self, data: &InodeData, mut flags: i32) -> io::Result<File> {
+    fn prepare_open_flags(&self, mut flags: i32) -> i32 {
         // When writeback caching is enabled, the kernel may send read requests even if the
         // userspace program opened the file write-only. So we need to ensure that we have opened
         // the file for reading as well as writing.
@@ -679,20 +679,26 @@ impl PassthroughFs {
             flags |= libc::O_RDWR;
         }
 
-        // When writeback caching is enabled the kernel is responsible for handling `O_APPEND`.
-        // However, this breaks atomicity as the file may have changed on disk, invalidating the
-        // cached copy of the data in the kernel and the offset that the kernel thinks is the end of
-        // the file. Just allow this for now as it is the user's responsibility to enable writeback
-        // caching only for directories that are not shared. It also means that we need to clear the
-        // `O_APPEND` flag.
-        if writeback && flags & libc::O_APPEND != 0 {
-            flags &= !libc::O_APPEND;
+        // We need to clean the `O_APPEND` flag in case the file is mem mapped or if the flag
+        // is later modified in the guest using `fcntl(F_SETFL)`. We do a per-write `O_APPEND`
+        // check setting `RWF_APPEND` for non-mmapped writes, if necessary.
+        flags &= !libc::O_APPEND;
+
+        // Clean O_NOATIME (unless specified otherwise with --preserve-noatime) to prevent
+        // potential permission errors when running in unprivileged mode.
+        if self.cfg.clean_noatime {
+            flags &= !libc::O_NOATIME;
         }
 
         if !self.cfg.allow_direct_io && flags & libc::O_DIRECT != 0 {
             flags &= !libc::O_DIRECT;
         }
 
+        flags
+    }
+
+    fn open_inode(&self, data: &InodeData, flags: i32) -> io::Result<File> {
+        let flags = self.prepare_open_flags(flags);
         data.open_file(flags | libc::O_CLOEXEC, &self.proc_self_fd)?
             .into_file()
     }
@@ -982,17 +988,6 @@ impl PassthroughFs {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        // We need to clean the `O_APPEND` flag in case the file is mem mapped or if the flag
-        // is later modified in the guest using `fcntl(F_SETFL)`. We do a per-write `O_APPEND`
-        // check setting `RWF_APPEND` for non-mmapped writes, if necessary.
-        let mut flags = flags & !(libc::O_APPEND as u32);
-
-        // Clean O_NOATIME (unless specified otherwise with --preserve-noatime) to prevent
-        // potential permission errors when running in unprivileged mode.
-        if self.cfg.clean_noatime {
-            flags &= !(libc::O_NOATIME as u32)
-        }
-
         let inode_data = self.inodes.get(inode).ok_or_else(ebadf)?;
         let file_type = FileType::from_mode(inode_data.mode);
         let file = {
@@ -1819,10 +1814,7 @@ impl FileSystem for PassthroughFs {
         let data = self.inodes.get(parent).ok_or_else(ebadf)?;
         let parent_file = data.get_file()?;
 
-        // We need to clean the `O_APPEND` flag in case the file is mem mapped or if the flag
-        // is later modified in the guest using `fcntl(F_SETFL)`. We do a per-write `O_APPEND`
-        // check setting `RWF_APPEND` for non-mmapped writes, if necessary.
-        let create_flags = flags & !(libc::O_APPEND as u32);
+        let create_flags = self.prepare_open_flags(flags as i32) as u32;
         let fd = self.do_create(
             &ctx,
             &parent_file,
@@ -2813,6 +2805,141 @@ impl From<GuestFile> for HandleDataFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::filesystem::SerializableFileSystem;
+    use vmm_sys_util::tempdir::TempDir;
+
+    fn handle_flags(fs: &PassthroughFs, inode: Inode, handle: Handle) -> i32 {
+        let data = fs.find_handle(handle, inode).unwrap();
+        let file = data.file.get().unwrap().read().unwrap();
+        let flags = unsafe { libc::fcntl(file.as_fd().as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags, -1, "F_GETFL failed: {}", io::Error::last_os_error());
+        flags
+    }
+
+    fn open_flags_apply_to_create_open_and_restore(
+        allow_direct_io: bool,
+        restore_allow_direct_io: bool,
+    ) {
+        let ctx = Context {
+            uid: unsafe { libc::geteuid() }.into(),
+            gid: unsafe { libc::getegid() }.into(),
+            pid: unsafe { libc::getpid() },
+        };
+        let flags = (libc::O_WRONLY | libc::O_APPEND | libc::O_NOATIME | libc::O_DIRECT) as u32;
+        let mask = libc::O_ACCMODE | libc::O_APPEND | libc::O_NOATIME | libc::O_DIRECT;
+        let name = CStr::from_bytes_with_nul(b"file\0")
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        for (writeback, clean_noatime, restore_clean_noatime, expected_flags) in [
+            (false, true, true, libc::O_WRONLY),
+            (true, true, true, libc::O_RDWR),
+            (false, false, false, libc::O_WRONLY | libc::O_NOATIME),
+            (false, true, false, libc::O_WRONLY),
+        ] {
+            let restored_flags = expected_flags
+                | if restore_allow_direct_io {
+                    libc::O_DIRECT
+                } else {
+                    0
+                }
+                | if restore_clean_noatime {
+                    0
+                } else {
+                    libc::O_NOATIME
+                };
+            let expected_flags = expected_flags | if allow_direct_io { libc::O_DIRECT } else { 0 };
+            for use_openat2 in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let mut fs = PassthroughFs::new(Config {
+                    root_dir: dir.as_path().to_str().unwrap().to_owned(),
+                    inode_file_handles: InodeFileHandlesMode::Never,
+                    allow_direct_io,
+                    writeback,
+                    clean_noatime,
+                    ..Default::default()
+                })
+                .unwrap();
+                if use_openat2 && !fs.os_facts.has_openat2 {
+                    continue;
+                }
+                fs.os_facts.has_openat2 = use_openat2;
+                let negotiated = fs.init(FsOptions::WRITEBACK_CACHE).unwrap();
+                assert_eq!(negotiated.contains(FsOptions::WRITEBACK_CACHE), writeback);
+
+                let create = |flags| {
+                    fs.create(
+                        ctx,
+                        fuse::ROOT_ID,
+                        name,
+                        libc::S_IFREG | 0o600,
+                        false,
+                        flags,
+                        0,
+                        Extensions::default(),
+                    )
+                };
+                let (entry, created, _) = create(flags).unwrap();
+                let (existing, reopened, _) = create(flags).unwrap();
+                assert_eq!(entry.inode, existing.inode);
+
+                let error = create(flags | libc::O_EXCL as u32)
+                    .err()
+                    .expect("O_EXCL must reject the existing file");
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+
+                let (opened, _) = fs.open(ctx, entry.inode, false, flags).unwrap();
+
+                fs.prepare_serialization(Arc::new(AtomicBool::new(false)));
+                let state_path = dir.as_path().join("migration-state");
+                fs.serialize(File::create(&state_path).unwrap(), None)
+                    .unwrap();
+                let restored = PassthroughFs::new(Config {
+                    root_dir: dir.as_path().to_str().unwrap().to_owned(),
+                    inode_file_handles: InodeFileHandlesMode::Never,
+                    allow_direct_io: restore_allow_direct_io,
+                    writeback,
+                    clean_noatime: restore_clean_noatime,
+                    ..Default::default()
+                })
+                .unwrap();
+                restored
+                    .deserialize_and_apply(File::open(&state_path).unwrap())
+                    .unwrap();
+
+                for (operation, handle) in [
+                    ("new-file CREATE", created),
+                    ("existing-file CREATE", reopened),
+                    ("ordinary OPEN", opened),
+                ] {
+                    assert_eq!(
+                        handle_flags(&fs, entry.inode, handle.unwrap()) & mask,
+                        expected_flags,
+                        "allow_direct_io={allow_direct_io} writeback={writeback} clean_noatime={clean_noatime} openat2={use_openat2} {operation}",
+                    );
+                    assert_eq!(
+                        handle_flags(&restored, entry.inode, handle.unwrap()) & mask,
+                        restored_flags,
+                        "restored allow_direct_io={restore_allow_direct_io} writeback={writeback} clean_noatime={restore_clean_noatime} openat2={use_openat2} {operation}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_flags_with_direct_io_disabled() {
+        open_flags_apply_to_create_open_and_restore(false, false);
+    }
+
+    #[test]
+    #[ignore = "requires a backing filesystem that accepts O_DIRECT"]
+    fn open_flags_with_direct_io_enabled() {
+        open_flags_apply_to_create_open_and_restore(false, true);
+        open_flags_apply_to_create_open_and_restore(true, true);
+    }
 
     #[test]
     fn setxattr_non_utf8_name_does_not_clear_sgid() {

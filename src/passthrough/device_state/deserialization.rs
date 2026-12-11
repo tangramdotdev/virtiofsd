@@ -495,10 +495,7 @@ impl serialized::Handle {
 
         let (file, migration_info) = match self.source {
             serialized::HandleSource::OpenInode { flags } => {
-                let handle_data_file = match inode
-                    .open_file(flags, &fs.proc_self_fd)
-                    .and_then(|f| f.into_file())
-                {
+                let handle_data_file = match fs.open_inode(&inode, flags) {
                     Ok(f) => fs.guest_fds.allocate(f).map(Into::into),
                     Err(err) => {
                         let error_msg = if let Ok(path) = inode.get_path(&fs.proc_self_fd) {
