@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 use crate::{fuse, Error};
 
 use std::convert::TryFrom;
